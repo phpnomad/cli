@@ -26,6 +26,7 @@ final class IndexedClassAdapter
             'isAbstract' => $class->isAbstract,
             'parentClass' => $class->parentClass,
             'description' => $class->description,
+            'references' => $class->references,
         ];
     }
 
@@ -43,7 +44,8 @@ final class IndexedClassAdapter
             constructorParams: array_map(fn($p) => $this->paramAdapter->fromArray($p), $data['constructorParams'] ?? []),
             isAbstract: $data['isAbstract'] ?? false,
             parentClass: $data['parentClass'] ?? null,
-            description: $data['description'] ?? null
+            description: $data['description'] ?? null,
+            references: $data['references'] ?? []
         );
     }
 }

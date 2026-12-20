@@ -690,7 +690,7 @@ phpnomad inspect:routes --path=.  # Route table
 | `mutations.jsonl` | Mutation handlers | fqcn, actions, usesAdapter | `cat mutations.jsonl` |
 | `dependency-map.jsonl` | What each class depends on | fqcn, edges[{type, target}] | `grep "PayoutService" dependency-map.jsonl` |
 | `dependents-map.jsonl` | What depends on each class | fqcn, edges[{type, source}] | `grep "PayoutDatastore" dependents-map.jsonl` |
-| `orphans.jsonl` | Classes with no relationships | fqcn, file | `cat orphans.jsonl` |
+| `orphans.jsonl` | Classes that nothing in the project uses | fqcn, file | `cat orphans.jsonl` |
 
 ## Querying
 
