@@ -151,6 +151,24 @@ Summary
 
 Controllers using the `WithEndpointBase` trait show `{base}` as a prefix since the base path is resolved at runtime from a configuration provider.
 
+### `phpnomad inspect:tests`
+
+Name the test files that cover a change. It reads the test files and needs no index.
+
+```bash
+phpnomad inspect:tests --since=origin/main            # Everything changed since you left main
+phpnomad inspect:tests --files=lib/Orders/Ledger.php  # Files you name, separated by commas
+phpnomad inspect:tests --since=origin/main --format=json
+```
+
+`--since` covers committed, uncommitted, new and deleted files. The list format prints one path on each line, so it can feed the test runner:
+
+```bash
+phpnomad inspect:tests --since=origin/main | xargs -r -n1 vendor/bin/phpunit
+```
+
+A test is named when it mentions a changed class, interface, trait or enum, or when it uses a test helper that does. A test that reaches the class only through other code is not named, so run the whole suite once before you merge.
+
 ### `phpnomad make`
 
 Generate PHP files from a recipe spec and register them in the project.
