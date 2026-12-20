@@ -18,6 +18,9 @@ class ClassIndex
     /** @var array<string, IndexedClass> */
     protected array $vendorCache = [];
 
+    /** @var array<string, string[]> Names used by each trait of the project, keyed by FQCN */
+    protected array $traitReferences = [];
+
     /**
      * Scan PHP files in a directory and build a class index.
      *
@@ -36,6 +39,7 @@ class ClassIndex
 
         $parser = (new ParserFactory())->createForNewestSupportedVersion();
         $index = [];
+        $this->traitReferences = [];
 
         foreach ($finder as $file) {
             $relativePath = $this->relativePath($path, $file->getRealPath());
@@ -46,7 +50,46 @@ class ClassIndex
             }
         }
 
-        return $index;
+        return array_map(fn(IndexedClass $class) => $this->withTraitReferences($class), $index);
+    }
+
+    /**
+     * A trait's code runs as the code of the class that uses it, so the names
+     * it uses are the class's too.
+     */
+    protected function withTraitReferences(IndexedClass $class): IndexedClass
+    {
+        $names = array_fill_keys($class->references, true);
+        $queue = $class->traits;
+        $seen = [];
+
+        while (($trait = array_pop($queue)) !== null) {
+            if (isset($seen[$trait]) || !isset($this->traitReferences[$trait])) {
+                continue;
+            }
+
+            $seen[$trait] = true;
+
+            foreach ($this->traitReferences[$trait] as $name) {
+                $names[$name] = true;
+                $queue[] = $name;
+            }
+        }
+
+        unset($names[$class->fqcn]);
+
+        return new IndexedClass(
+            $class->fqcn,
+            $class->file,
+            $class->line,
+            $class->implements,
+            $class->traits,
+            $class->constructorParams,
+            $class->isAbstract,
+            $class->parentClass,
+            $class->description,
+            array_keys($names)
+        );
     }
 
     /**
@@ -157,6 +200,13 @@ class ClassIndex
         $classes = $nodeFinder->findInstanceOf($ast, Stmt\Class_::class);
         $results = [];
 
+        foreach ($nodeFinder->findInstanceOf($ast, Stmt\Trait_::class) as $trait) {
+            if ($trait->namespacedName !== null) {
+                $name = $trait->namespacedName->toString();
+                $this->traitReferences[$name] = $this->referencesIn($trait, $name);
+            }
+        }
+
         foreach ($classes as $classNode) {
             $result = $this->indexClassNode($classNode, $relativePath);
 
@@ -235,8 +285,28 @@ class ClassIndex
             $constructorParams,
             $classNode->isAbstract(),
             $parentClass,
-            $description
+            $description,
+            $this->referencesIn($classNode, $fqcn)
         );
+    }
+
+    /**
+     * Every name the code of a class or trait uses, apart from its own. Function and
+     * constant names come along, and match no class later.
+     *
+     * @return string[]
+     */
+    protected function referencesIn(Stmt\ClassLike $node, string $fqcn): array
+    {
+        $names = [];
+
+        foreach ((new NodeFinder())->findInstanceOf($node, Node\Name::class) as $name) {
+            $names[$name->toString()] = true;
+        }
+
+        unset($names[$fqcn], $names['self'], $names['static'], $names['parent']);
+
+        return array_keys($names);
     }
 
     protected function extractDescription(Stmt\Class_ $classNode): ?string

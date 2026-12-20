@@ -20,6 +20,7 @@ class DependencyGraphBuilder
         'proxies' => 'proxied-by',
         'resolves-to' => 'resolved-from',
         'mutates-via' => 'adapter-for',
+        'references' => 'referenced-by',
     ];
 
     /**
@@ -111,7 +112,35 @@ class DependencyGraphBuilder
             $edges[] = ['source' => $abstract, 'type' => 'resolves-to', 'target' => $binding->concrete, 'via' => $binding->source];
         }
 
-        return $edges;
+        return array_merge($edges, $this->collectReferences($index, $edges));
+    }
+
+    /**
+     * Uses that no edge above covers, such as `new Order()` or `Order::find()`.
+     * Only the project's own classes count as targets.
+     *
+     * @param list<array{source: string, type: string, target: string, via: ?string}> $edges
+     * @return list<array{source: string, type: string, target: string, via: ?string}>
+     */
+    protected function collectReferences(ProjectIndex $index, array $edges): array
+    {
+        $known = [];
+
+        foreach ($edges as $edge) {
+            $known[$edge['source']][$edge['target']] = true;
+        }
+
+        $references = [];
+
+        foreach ($index->classes as $class) {
+            foreach ($class->references as $target) {
+                if (isset($index->classes[$target]) && !isset($known[$class->fqcn][$target])) {
+                    $references[] = ['source' => $class->fqcn, 'type' => 'references', 'target' => $target, 'via' => null];
+                }
+            }
+        }
+
+        return $references;
     }
 
     /**
@@ -241,7 +270,8 @@ class DependencyGraphBuilder
     }
 
     /**
-     * Find classes with no edges in either direction.
+     * Find classes that nothing uses and that take no part in the project's
+     * wiring. A class that only names others in its code is still one of them.
      *
      * @param array<string, GraphNode> $dependencyMap
      * @param array<string, GraphNode> $dependentsMap
@@ -252,7 +282,12 @@ class DependencyGraphBuilder
         $orphans = [];
 
         foreach ($index->classes as $fqcn => $class) {
-            if (!isset($dependencyMap[$fqcn]) && !isset($dependentsMap[$fqcn])) {
+            $wired = array_filter(
+                isset($dependencyMap[$fqcn]) ? $dependencyMap[$fqcn]->edges : [],
+                fn(GraphEdge $edge) => $edge->type !== 'references'
+            );
+
+            if ($wired === [] && !isset($dependentsMap[$fqcn])) {
                 $orphans[] = new OrphanEntry($fqcn, $class->file);
             }
         }
