@@ -7,17 +7,38 @@ use PHPNomad\Cli\Indexer\Models\IndexedApplication;
 use PHPNomad\Cli\Indexer\Models\IndexedBinding;
 use PHPNomad\Cli\Indexer\Models\IndexedClass;
 use PHPNomad\Cli\Indexer\Models\InitializerReference;
+use PHPNomad\Cli\Indexer\Models\ListItem;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Stmt;
 use PhpParser\NodeFinder;
-use PhpParser\NodeTraverser;
-use PhpParser\NodeVisitor\NameResolver;
-use PhpParser\ParserFactory;
 
 class BootSequenceWalker
 {
     protected const BOOTSTRAPPER_FQCN = 'PHPNomad\\Loader\\Bootstrapper';
+    protected const NESTING_TRAIT = 'PHPNomad\\Loader\\Traits\\CanLoadInitializers';
+
+    /**
+     * What a class must declare to add anything to a project. A class that is
+     * only Loadable runs code at boot and registers nothing the index holds.
+     */
+    protected const CONTRIBUTES = [
+        'PHPNomad\\Loader\\Interfaces\\HasClassDefinitions',
+        'PHPNomad\\Rest\\Interfaces\\HasControllers',
+        'PHPNomad\\Events\\Interfaces\\HasListeners',
+        'PHPNomad\\Events\\Interfaces\\HasEventBindings',
+        'PHPNomad\\Console\\Interfaces\\HasCommands',
+        'PHPNomad\\Mutator\\Interfaces\\HasMutations',
+        'PHPNomad\\Tasks\\Interfaces\\HasTaskHandlers',
+        'PHPNomad\\GraphQL\\Interfaces\\HasTypeDefinitions',
+        'PHPNomad\\Update\\Interfaces\\HasUpdates',
+        'PHPNomad\\Facade\\Interfaces\\HasFacades',
+    ];
+
+    public function __construct(
+        protected ListResolver $lists
+    ) {
+    }
 
     /**
      * Find all Application classes and reconstruct their boot sequences.
@@ -26,213 +47,76 @@ class BootSequenceWalker
      * @param array<string, IndexedClass> $classIndex
      * @return IndexedApplication[]
      */
-    public function walk(string $path, array $classIndex): array
+    public function walk(string $path, array $classIndex, ClassSource $source): array
     {
         $applications = [];
 
-        foreach ($classIndex as $fqcn => $class) {
-            $filePath = rtrim($path, '/') . '/' . $class->file;
+        foreach ($classIndex as $class) {
+            $file = rtrim($path, '/') . '/' . $class->file;
+            $code = is_file($file) ? file_get_contents($file) : false;
 
-            if (!file_exists($filePath)) {
+            // Every class is read once already. Only a file that names the
+            // Bootstrapper is worth parsing a second time.
+            if ($code === false || !str_contains($code, 'Bootstrapper')) {
                 continue;
             }
 
-            $result = $this->analyzeFile($filePath, $class, $path);
+            $application = $this->analyzeClass($class, $source);
 
-            if ($result !== null) {
-                $applications[] = $result;
+            if ($application !== null) {
+                $applications[] = $application;
             }
         }
 
         return $applications;
     }
 
-    protected function analyzeFile(string $filePath, IndexedClass $class, string $basePath): ?IndexedApplication
+    protected function analyzeClass(IndexedClass $class, ClassSource $source): ?IndexedApplication
     {
-        $parser = (new ParserFactory())->createForNewestSupportedVersion();
-
-        $code = file_get_contents($filePath);
-
-        if ($code === false) {
-            return null;
-        }
-
-        try {
-            $ast = $parser->parse($code);
-        } catch (\Throwable $e) {
-            return null;
-        }
-
-        if ($ast === null) {
-            return null;
-        }
-
-        $traverser = new NodeTraverser();
-        $traverser->addVisitor(new NameResolver());
-        $ast = $traverser->traverse($ast);
-
-        $nodeFinder = new NodeFinder();
-        $classNodes = $nodeFinder->findInstanceOf($ast, Stmt\Class_::class);
-        $classNode = null;
-
-        foreach ($classNodes as $node) {
-            if ($node->namespacedName !== null && $node->namespacedName->toString() === $class->fqcn) {
-                $classNode = $node;
-                break;
-            }
-        }
-
-        if ($classNode === null) {
-            return null;
-        }
-
-        // Check if this class instantiates a Bootstrapper anywhere
-        $bootstrapperNews = $nodeFinder->find($classNode, function (Node $node) {
-            return $node instanceof Expr\New_
-                && $node->class instanceof Node\Name
-                && $node->class->toString() === self::BOOTSTRAPPER_FQCN;
-        });
-
-        if (empty($bootstrapperNews)) {
-            return null;
-        }
-
-        // This is an Application class. Parse its methods.
-        $preBindings = [];
-        $postBindings = [];
-        $bootstrapperCalls = [];
-
-        foreach ($classNode->getMethods() as $method) {
-            $methodName = $method->name->name;
-            $methodResults = $this->analyzeMethod($method, $classNode, $class);
-
-            foreach ($methodResults['bootstrapperCalls'] as $call) {
-                $bootstrapperCalls[] = $call;
-            }
-
-            // Bindings before the first Bootstrapper call are pre-bootstrap
-            // Bindings after the last Bootstrapper call are post-bootstrap
-            foreach ($methodResults['bindings'] as $binding) {
-                $preBindings[] = $binding;
-            }
-
-            foreach ($methodResults['postBindings'] as $binding) {
-                $postBindings[] = $binding;
-            }
-        }
-
-        return new IndexedApplication(
-            $class->fqcn,
-            $class->file,
-            $preBindings,
-            $bootstrapperCalls,
-            $postBindings
-        );
-    }
-
-    /**
-     * @return array{bootstrapperCalls: BootstrapperCall[], bindings: IndexedBinding[], postBindings: IndexedBinding[]}
-     */
-    protected function analyzeMethod(Stmt\ClassMethod $method, Stmt\Class_ $classNode, IndexedClass $class): array
-    {
-        $methodName = $method->name->name;
         $bootstrapperCalls = [];
         $preBindings = [];
         $postBindings = [];
-        $seenBootstrapper = false;
 
-        if ($method->stmts === null) {
-            return ['bootstrapperCalls' => [], 'bindings' => [], 'postBindings' => []];
-        }
+        foreach ($source->node($class->fqcn)?->getMethods() ?? [] as $method) {
+            $seenBootstrapper = false;
 
-        foreach ($method->stmts as $stmt) {
-            $this->walkStatement($stmt, $methodName, $classNode, $class, $bootstrapperCalls, $preBindings, $postBindings, $seenBootstrapper);
-        }
+            foreach ($this->lists->findInScope($method->stmts ?? [], Node::class) as $step) {
+                if ($step instanceof Expr\New_ && $this->isBootstrapper($step)) {
+                    $seenBootstrapper = true;
+                    $bootstrapperCalls[] = new BootstrapperCall(
+                        $method->name->name,
+                        $step->getStartLine(),
+                        $this->extractInitializerRefs($step, $class->fqcn, $method, $source)
+                    );
+                    continue;
+                }
 
-        return [
-            'bootstrapperCalls' => $bootstrapperCalls,
-            'bindings' => $preBindings,
-            'postBindings' => $postBindings,
-        ];
-    }
+                $binding = $this->extractContainerBinding($step, $class);
 
-    /**
-     * @param BootstrapperCall[] $bootstrapperCalls
-     * @param IndexedBinding[] $preBindings
-     * @param IndexedBinding[] $postBindings
-     */
-    protected function walkStatement(
-        Node $stmt,
-        string $methodName,
-        Stmt\Class_ $classNode,
-        IndexedClass $class,
-        array &$bootstrapperCalls,
-        array &$preBindings,
-        array &$postBindings,
-        bool &$seenBootstrapper
-    ): void {
-        // Check for new Bootstrapper(...) — could be standalone or chained with ->load()
-        $bootstrapperNew = $this->findBootstrapperNew($stmt);
+                if ($binding === null) {
+                    continue;
+                }
 
-        if ($bootstrapperNew !== null) {
-            $refs = $this->extractInitializerRefs($bootstrapperNew, $classNode);
-            $bootstrapperCalls[] = new BootstrapperCall($methodName, $bootstrapperNew->getStartLine(), $refs);
-            $seenBootstrapper = true;
-            return;
-        }
-
-        // Check for $this->container->bind() or ->bindFactory() calls
-        $binding = $this->extractContainerBinding($stmt, $class);
-
-        if ($binding !== null) {
-            if ($seenBootstrapper) {
-                $postBindings[] = $binding;
-            } else {
-                $preBindings[] = $binding;
-            }
-            return;
-        }
-
-        // Check for variable assignments containing Bootstrapper new — e.g., $bootstrapper = new Bootstrapper(...)
-        if ($stmt instanceof Stmt\Expression && $stmt->expr instanceof Expr\Assign) {
-            $bootstrapperNew = $this->findBootstrapperNew($stmt->expr->expr);
-
-            if ($bootstrapperNew !== null) {
-                $refs = $this->extractInitializerRefs($bootstrapperNew, $classNode);
-                $bootstrapperCalls[] = new BootstrapperCall($methodName, $bootstrapperNew->getStartLine(), $refs);
-                $seenBootstrapper = true;
+                // A binding made before the method's first Bootstrapper can be
+                // replaced by an initializer. One made after it has the last word.
+                if ($seenBootstrapper) {
+                    $postBindings[] = $binding;
+                } else {
+                    $preBindings[] = $binding;
+                }
             }
         }
+
+        if ($bootstrapperCalls === []) {
+            return null;
+        }
+
+        return new IndexedApplication($class->fqcn, $class->file, $preBindings, $bootstrapperCalls, $postBindings);
     }
 
-    /**
-     * Find a new Bootstrapper() expression within a statement.
-     */
-    protected function findBootstrapperNew(Node $node): ?Expr\New_
+    protected function isBootstrapper(Expr\New_ $new): bool
     {
-        // Direct: new Bootstrapper(...)
-        if ($node instanceof Expr\New_
-            && $node->class instanceof Node\Name
-            && $node->class->toString() === self::BOOTSTRAPPER_FQCN
-        ) {
-            return $node;
-        }
-
-        // Chained: (new Bootstrapper(...))->load()
-        if ($node instanceof Stmt\Expression) {
-            $node = $node->expr;
-        }
-
-        if ($node instanceof Expr\MethodCall && $node->var instanceof Expr\New_) {
-            return $this->findBootstrapperNew($node->var);
-        }
-
-        // Assignment: $var = new Bootstrapper(...)
-        if ($node instanceof Expr\Assign) {
-            return $this->findBootstrapperNew($node->expr);
-        }
-
-        return null;
+        return $new->class instanceof Node\Name && $new->class->toString() === self::BOOTSTRAPPER_FQCN;
     }
 
     /**
@@ -240,226 +124,223 @@ class BootSequenceWalker
      *
      * @return InitializerReference[]
      */
-    protected function extractInitializerRefs(Expr\New_ $newExpr, Stmt\Class_ $classNode): array
+    protected function extractInitializerRefs(Expr\New_ $newExpr, string $class, Stmt\ClassMethod $method, ClassSource $source): array
     {
-        $args = $newExpr->args;
+        $items = [];
 
-        // First arg is the container, skip it
-        $initArgs = array_slice($args, 1);
+        // The first argument is the container.
+        foreach (array_slice($newExpr->getArgs(), 1) as $arg) {
+            array_push($items, ...$this->lists->resolve($arg->value, $class, $method, $source));
+        }
+
         $refs = [];
+        $this->addReferences($items, $source, $refs);
 
-        foreach ($initArgs as $arg) {
-            if ($arg instanceof Node\Arg && $arg->unpack) {
-                // Spread: ...$variable or ...$this->method()
-                $spreadRefs = $this->resolveSpreadArg($arg->value, $classNode);
-                array_push($refs, ...$spreadRefs);
-            } elseif ($arg instanceof Node\Arg) {
-                $argRefs = $this->resolveInitializerArg($arg->value, $classNode);
-                array_push($refs, ...$argRefs);
-            }
-        }
-
-        return $refs;
+        return array_values($refs);
     }
 
     /**
-     * Resolve a spread argument (...$var or ...$this->method()).
+     * Turn list items into references, each followed by the initializers it
+     * loads itself. An initializer already in the list keeps its first place.
      *
-     * @return InitializerReference[]
+     * @param ListItem[] $items
+     * @param array<int|string, InitializerReference> $refs
      */
-    protected function resolveSpreadArg(Expr $expr, Stmt\Class_ $classNode): array
+    protected function addReferences(array $items, ClassSource $source, array &$refs): void
     {
-        // ...$this->getCoreInitializers()
-        if ($expr instanceof Expr\MethodCall
-            && $expr->var instanceof Expr\Variable
-            && $expr->var->name === 'this'
-            && $expr->name instanceof Node\Identifier
-        ) {
-            return $this->resolveThisMethodCall($expr->name->name, $classNode);
-        }
+        foreach ($items as $item) {
+            $names = $this->constructedBy($item, $source);
 
-        // ...$variable — trace back to assignment
-        if ($expr instanceof Expr\Variable && is_string($expr->name)) {
-            return $this->resolveVariableInClass($expr->name, $classNode);
-        }
-
-        return [new InitializerReference(null, '$' . ($expr instanceof Expr\Variable && is_string($expr->name) ? $expr->name : 'unknown'), true)];
-    }
-
-    /**
-     * Resolve a single Bootstrapper constructor arg.
-     *
-     * @return InitializerReference[]
-     */
-    protected function resolveInitializerArg(Expr $expr, Stmt\Class_ $classNode): array
-    {
-        // new SomeInitializer()
-        if ($expr instanceof Expr\New_ && $expr->class instanceof Node\Name) {
-            return [new InitializerReference($expr->class->toString(), 'inline', false)];
-        }
-
-        // $this->getCoreInitializers() — not spread, passed directly
-        if ($expr instanceof Expr\MethodCall
-            && $expr->var instanceof Expr\Variable
-            && $expr->var->name === 'this'
-            && $expr->name instanceof Node\Identifier
-        ) {
-            return $this->resolveThisMethodCall($expr->name->name, $classNode);
-        }
-
-        // $variable
-        if ($expr instanceof Expr\Variable && is_string($expr->name)) {
-            return $this->resolveVariableInClass($expr->name, $classNode);
-        }
-
-        return [new InitializerReference(null, 'unresolved', true)];
-    }
-
-    /**
-     * Follow a $this->method() call to extract its returned Initializer list.
-     *
-     * @return InitializerReference[]
-     */
-    protected function resolveThisMethodCall(string $methodName, Stmt\Class_ $classNode): array
-    {
-        $method = $classNode->getMethod($methodName);
-
-        if ($method === null || $method->stmts === null) {
-            return [new InitializerReference(null, $methodName . '()', true)];
-        }
-
-        // Find the return statement
-        foreach ($method->stmts as $stmt) {
-            if (!($stmt instanceof Stmt\Return_)) {
+            if ($names !== []) {
+                foreach ($names as $fqcn) {
+                    $this->addReference($fqcn, $item->source, $source, $refs);
+                }
                 continue;
             }
 
-            if ($stmt->expr instanceof Expr\Array_) {
-                return $this->extractNewExprsFromArray($stmt->expr, $methodName);
+            $provided = $this->providedBy($item, $source);
+
+            foreach ($provided as $fqcn => $provider) {
+                $this->addReference($fqcn, 'via ' . $provider, $source, $refs);
+            }
+
+            if ($provided === []) {
+                $refs[] = new InitializerReference(null, $item->source, true);
             }
         }
-
-        return [new InitializerReference(null, $methodName . '()', true)];
     }
 
     /**
-     * Resolve a $variable reference by searching for its assignment in the class.
-     *
-     * @return InitializerReference[]
+     * @param array<int|string, InitializerReference> $refs
      */
-    protected function resolveVariableInClass(string $varName, Stmt\Class_ $classNode): array
+    protected function addReference(string $fqcn, string $label, ClassSource $source, array &$refs): void
     {
-        // Search all methods for assignments to this variable
-        foreach ($classNode->getMethods() as $method) {
-            if ($method->stmts === null) {
+        if (isset($refs[$fqcn])) {
+            return;
+        }
+
+        $refs[$fqcn] = new InitializerReference($fqcn, $label, false);
+
+        if (in_array(self::NESTING_TRAIT, $source->traits($fqcn), true)) {
+            $this->addReferences($this->lists->propertyEntries($fqcn, 'initializers', $source) ?? [], $source, $refs);
+        }
+    }
+
+    /**
+     * The classes an item constructs, when its own expression says so.
+     *
+     * @return string[]
+     */
+    protected function constructedBy(ListItem $item, ClassSource $source): array
+    {
+        if ($item->value instanceof Expr\New_) {
+            return $this->constructedNames($item->value, $item, $source);
+        }
+
+        if (!$item->isResolved) {
+            return [];
+        }
+
+        // An entry can be a variable or a choice: `[$first, $on ? new A() : new B()]`.
+        $names = [];
+
+        foreach ($this->lists->resolve($item->value, $item->class, $item->scope, $source, $item->source) as $part) {
+            if ($part->value instanceof Expr\New_) {
+                array_push($names, ...$this->constructedNames($part->value, $part, $source));
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * The class a `new` expression names. `new $class()` inside a loop over
+     * class names gives every name in the loop's list.
+     *
+     * @return string[]
+     */
+    protected function constructedNames(Expr\New_ $new, ListItem $item, ClassSource $source): array
+    {
+        if ($new->class instanceof Node\Name) {
+            return [$new->class->toString()];
+        }
+
+        if (!$new->class instanceof Expr\Variable || $item->scope === null) {
+            return [];
+        }
+
+        $names = [];
+
+        foreach ($this->lists->findInScope($item->scope->stmts ?? [], Stmt\Foreach_::class) as $loop) {
+            if (!$loop->valueVar instanceof Expr\Variable || $loop->valueVar->name !== $new->class->name) {
                 continue;
             }
 
-            foreach ($method->stmts as $stmt) {
-                if (!($stmt instanceof Stmt\Expression) || !($stmt->expr instanceof Expr\Assign)) {
+            foreach ($this->lists->resolve($loop->expr, $item->class, $item->scope, $source) as $entry) {
+                $name = $this->resolveClassConstFetch($entry->value);
+
+                if ($name !== null) {
+                    $names[] = $name;
+                }
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * Initializers reached through the objects an unreadable expression is
+     * made from, each with the class that constructs it.
+     *
+     * A project may keep its initializers in objects of its own, such as
+     * `$this->packages()->forDomain('orders')`. The call can't be read without
+     * running it, but the classes behind it say which initializers they
+     * construct. This takes all of them, so it can include one that the call
+     * would leave out. It never follows a class outside the project.
+     *
+     * @return array<string, string> Initializer FQCN => FQCN of the class that constructs it
+     */
+    protected function providedBy(ListItem $item, ClassSource $source): array
+    {
+        $pending = $this->constructedInside($item->value, $item->class, $item->scope, $source);
+        $seen = [];
+        $provided = [];
+
+        while ($pending !== []) {
+            $fqcn = array_shift($pending);
+
+            if (isset($seen[$fqcn]) || !$source->isProjectClass($fqcn)) {
+                continue;
+            }
+
+            $seen[$fqcn] = true;
+            $node = $source->node($fqcn);
+
+            if ($node === null) {
+                continue;
+            }
+
+            foreach ((new NodeFinder())->findInstanceOf($node->stmts, Expr\New_::class) as $new) {
+                if (!$new->class instanceof Node\Name || $new->class->isSpecialClassName()) {
                     continue;
                 }
 
-                $assign = $stmt->expr;
+                $name = $new->class->toString();
 
-                if (!($assign->var instanceof Expr\Variable) || $assign->var->name !== $varName) {
-                    continue;
-                }
-
-                // $var = array_merge(...)
-                if ($assign->expr instanceof Expr\FuncCall
-                    && $assign->expr->name instanceof Node\Name
-                    && $assign->expr->name->toString() === 'array_merge'
-                ) {
-                    return $this->resolveArrayMerge($assign->expr, $classNode);
-                }
-
-                // $var = [new Foo(), new Bar()]
-                if ($assign->expr instanceof Expr\Array_) {
-                    return $this->extractNewExprsFromArray($assign->expr, '$' . $varName);
-                }
-            }
-
-            // Also check method parameters — if it's a parameter, it's dynamic
-            foreach ($method->params as $param) {
-                if ($param->var instanceof Expr\Variable && $param->var->name === $varName) {
-                    return [new InitializerReference(null, '$' . $varName, true)];
+                if (array_intersect(self::CONTRIBUTES, $source->interfaces($name)) !== []) {
+                    $provided[$name] ??= $fqcn;
+                } else {
+                    $pending[] = $name;
                 }
             }
         }
 
-        return [new InitializerReference(null, '$' . $varName, true)];
+        return $provided;
     }
 
     /**
-     * Resolve an array_merge(...) call into ordered Initializer references.
+     * The classes constructed in an expression, in the class's own methods it
+     * calls, and in the variables and properties it uses.
      *
-     * @return InitializerReference[]
+     * @param array<string, true> $seen
+     * @return string[]
      */
-    protected function resolveArrayMerge(Expr\FuncCall $funcCall, Stmt\Class_ $classNode): array
+    protected function constructedInside(Node $node, string $class, ?Stmt\ClassMethod $scope, ClassSource $source, array &$seen = []): array
     {
-        $refs = [];
+        $names = [];
 
-        foreach ($funcCall->args as $arg) {
-            if (!($arg instanceof Node\Arg)) {
+        foreach ($this->lists->findInScope([$node], Expr::class) as $expr) {
+            if ($expr instanceof Expr\New_ && $expr->class instanceof Node\Name) {
+                $names[] = $expr->class->toString();
                 continue;
             }
 
-            $expr = $arg->value;
+            $reads = null;
+            $key = null;
 
-            // Array literal: [new Foo(), new Bar()]
-            if ($expr instanceof Expr\Array_) {
-                $arrayRefs = $this->extractNewExprsFromArray($expr, 'inline');
-                array_push($refs, ...$arrayRefs);
+            if ($expr instanceof Expr\MethodCall && $expr->name instanceof Node\Identifier && $this->lists->methodOwner($expr, $class, $source) === $class) {
+                $key = $expr->name->name . '()';
+                $reads = fn() => $this->lists->returnsOf($class, $expr->name->name, $source);
+            } elseif ($expr instanceof Expr\Variable && is_string($expr->name) && $expr->name !== 'this' && $scope !== null) {
+                $key = '$' . $expr->name . '@' . $scope->name->name;
+                $reads = fn() => $this->lists->resolve($expr, $class, $scope, $source);
+            } elseif ($expr instanceof Expr\PropertyFetch && $this->lists->ownProperty($expr) !== null) {
+                $key = '$this->' . $this->lists->ownProperty($expr);
+                $reads = fn() => $this->lists->resolve($expr, $class, $scope, $source);
+            }
+
+            if ($reads === null || isset($seen[$key])) {
                 continue;
             }
 
-            // $this->getCoreInitializers()
-            if ($expr instanceof Expr\MethodCall
-                && $expr->var instanceof Expr\Variable
-                && $expr->var->name === 'this'
-                && $expr->name instanceof Node\Identifier
-            ) {
-                $methodRefs = $this->resolveThisMethodCall($expr->name->name, $classNode);
-                array_push($refs, ...$methodRefs);
-                continue;
-            }
+            $seen[$key] = true;
 
-            // $variable
-            if ($expr instanceof Expr\Variable && is_string($expr->name)) {
-                $varRefs = $this->resolveVariableInClass($expr->name, $classNode);
-                array_push($refs, ...$varRefs);
-                continue;
-            }
-
-            $refs[] = new InitializerReference(null, 'unresolved', true);
-        }
-
-        return $refs;
-    }
-
-    /**
-     * Extract new SomeClass() expressions from an array literal.
-     *
-     * @return InitializerReference[]
-     */
-    protected function extractNewExprsFromArray(Expr\Array_ $array, string $source): array
-    {
-        $refs = [];
-
-        foreach ($array->items as $item) {
-            if ($item === null) {
-                continue;
-            }
-
-            if ($item->value instanceof Expr\New_ && $item->value->class instanceof Node\Name) {
-                $refs[] = new InitializerReference($item->value->class->toString(), $source, false);
-            } else {
-                $refs[] = new InitializerReference(null, $source, true);
+            foreach ($reads() ?? [] as $item) {
+                array_push($names, ...$this->constructedInside($item->value, $item->class, $item->scope, $source, $seen));
             }
         }
 
-        return $refs;
+        return $names;
     }
 
     /**
@@ -512,7 +393,12 @@ class BootSequenceWalker
             return true;
         }
 
-        return false;
+        // $this->getContainer()
+        return $expr instanceof Expr\MethodCall
+            && $expr->var instanceof Expr\Variable
+            && $expr->var->name === 'this'
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->name === 'getContainer';
     }
 
     /**
