@@ -15,11 +15,16 @@ use Symfony\Component\Finder\Finder;
 
 class ClassIndex
 {
+    protected const NO_EXTENSION = '/^[^.]+$/';
+
     /** @var array<string, IndexedClass> */
     protected array $vendorCache = [];
 
     /** @var array<string, string[]> Names used by each trait of the project, keyed by FQCN */
     protected array $traitReferences = [];
+
+    /** @var array<string, string[]> Names used by code that belongs to no class, keyed by file */
+    protected array $looseReferences = [];
 
     /**
      * Scan PHP files in a directory and build a class index.
@@ -29,7 +34,7 @@ class ClassIndex
     public function build(string $path, bool $includeVendor = false): array
     {
         $finder = new Finder();
-        $finder->files()->name('*.php')->in($path);
+        $finder->files()->name(['*.php', self::NO_EXTENSION])->in($path);
 
         if (!$includeVendor) {
             $finder->exclude(['vendor', 'tests', 'node_modules']);
@@ -40,10 +45,18 @@ class ClassIndex
         $parser = (new ParserFactory())->createForNewestSupportedVersion();
         $index = [];
         $this->traitReferences = [];
+        $this->looseReferences = [];
 
         foreach ($finder as $file) {
+            $code = $file->getContents();
+
+            // Scripts such as bin/console often have no extension, and say what runs them.
+            if ($file->getExtension() !== 'php' && preg_match('/^#!.*\bphp/', $code) !== 1) {
+                continue;
+            }
+
             $relativePath = $this->relativePath($path, $file->getRealPath());
-            $results = $this->parseFile($parser, $file->getContents(), $relativePath);
+            $results = $this->parseFile($parser, $code, $relativePath);
 
             foreach ($results as $class) {
                 $index[$class->fqcn] = $class;
@@ -51,6 +64,16 @@ class ClassIndex
         }
 
         return array_map(fn(IndexedClass $class) => $this->withTraitReferences($class), $index);
+    }
+
+    /**
+     * Names used by scripts, functions, enums and interfaces in the last build.
+     *
+     * @return array<string, string[]> Keyed by file
+     */
+    public function looseReferences(): array
+    {
+        return $this->looseReferences;
     }
 
     /**
@@ -207,6 +230,12 @@ class ClassIndex
             }
         }
 
+        $loose = $this->namesOutsideClasses($ast);
+
+        if ($loose !== []) {
+            $this->looseReferences[$relativePath] = $loose;
+        }
+
         foreach ($classes as $classNode) {
             $result = $this->indexClassNode($classNode, $relativePath);
 
@@ -291,6 +320,44 @@ class ClassIndex
     }
 
     /**
+     * @param Node|Node[] $nodes
+     * @return string[]
+     */
+    protected function namesIn(Node|array $nodes): array
+    {
+        return array_map(
+            fn(Node\Name $name) => $name->toString(),
+            (new NodeFinder())->findInstanceOf($nodes, Node\Name::class)
+        );
+    }
+
+    /**
+     * An import on its own is not a use, so `use` statements are left out.
+     *
+     * @param Node[] $statements
+     * @return string[]
+     */
+    protected function namesOutsideClasses(array $statements): array
+    {
+        $names = [];
+
+        foreach ($statements as $statement) {
+            if ($statement instanceof Stmt\Namespace_) {
+                $names = array_merge($names, $this->namesOutsideClasses($statement->stmts));
+            } elseif (
+                !$statement instanceof Stmt\Class_
+                && !$statement instanceof Stmt\Trait_
+                && !$statement instanceof Stmt\Use_
+                && !$statement instanceof Stmt\GroupUse
+            ) {
+                $names = array_merge($names, $this->namesIn($statement));
+            }
+        }
+
+        return array_values(array_unique($names));
+    }
+
+    /**
      * Every name the code of a class or trait uses, apart from its own. Function and
      * constant names come along, and match no class later.
      *
@@ -298,11 +365,7 @@ class ClassIndex
      */
     protected function referencesIn(Stmt\ClassLike $node, string $fqcn): array
     {
-        $names = [];
-
-        foreach ((new NodeFinder())->findInstanceOf($node, Node\Name::class) as $name) {
-            $names[$name->toString()] = true;
-        }
+        $names = array_fill_keys($this->namesIn($node), true);
 
         unset($names[$fqcn], $names['self'], $names['static'], $names['parent']);
 

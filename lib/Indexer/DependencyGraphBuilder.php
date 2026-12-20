@@ -26,11 +26,21 @@ class DependencyGraphBuilder
     /**
      * Build both dependency graph directions and orphan list from the project index.
      *
+     * @param array<string, string[]> $looseReferences Names used by code outside any class, keyed by file
      * @return array{dependencyMap: array<string, GraphNode>, dependentsMap: array<string, GraphNode>, orphans: OrphanEntry[]}
      */
-    public function build(ProjectIndex $index): array
+    public function build(ProjectIndex $index, array $looseReferences = []): array
     {
         $rawEdges = $this->collectEdges($index);
+
+        // Code outside any class has no name to go by, so its file stands for it.
+        foreach ($looseReferences as $file => $names) {
+            foreach ($names as $name) {
+                if (isset($index->classes[$name])) {
+                    $rawEdges[] = ['source' => $file, 'type' => 'references', 'target' => $name, 'via' => null];
+                }
+            }
+        }
 
         $dependencyMap = $this->buildDependencyMap($rawEdges, $index);
         $dependentsMap = $this->buildDependentsMap($rawEdges, $index);

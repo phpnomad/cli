@@ -4,6 +4,7 @@ namespace PHPNomad\Cli;
 
 use PHPNomad\Cli\Commands\ContextCommand;
 use PHPNomad\Cli\Commands\IndexCommand;
+use PHPNomad\Cli\Commands\InspectChangesCommand;
 use PHPNomad\Cli\Commands\InspectDiCommand;
 use PHPNomad\Cli\Commands\InspectRoutesCommand;
 use PHPNomad\Cli\Commands\InspectTestsCommand;
@@ -46,6 +47,7 @@ class Initializer implements CanSetContainer, HasClassDefinitions, HasCommands
             InspectDiCommand::class,
             InspectRoutesCommand::class,
             InspectTestsCommand::class,
+            InspectChangesCommand::class,
             ContextCommand::class,
             MakeCommand::class,
             RecipesInitCommand::class,
