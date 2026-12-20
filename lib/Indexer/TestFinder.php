@@ -25,19 +25,20 @@ class TestFinder
 
     /**
      * @param array<string, string> $changed Source of each changed file, keyed by its path under $path
-     * @return string[] Test files under $path, sorted
+     * @return string[] Test files under $path, the closest to the change first
      */
     public function find(string $path, array $changed): array
     {
         $path = rtrim($path, '/');
         $this->used = [];
+        /** @var array<string, int[]> $tests */
         $tests = [];
         $names = [];
 
         foreach ($changed as $file => $code) {
             if (str_ends_with($file, self::TEST_SUFFIX)) {
                 if (is_file($path . '/' . $file)) {
-                    $tests[$file] = true;
+                    $tests[$file] = [-1];
                 }
                 continue;
             }
@@ -48,22 +49,25 @@ class TestFinder
         }
 
         if ($names === []) {
-            return $this->sorted($tests);
+            return $this->closestFirst($tests);
         }
 
         $sources = $this->testSources($path);
+        $shortNames = array_unique(array_map(fn(string $name) => $this->shortName($name), array_keys($names)));
+        $distance = 0;
 
         // A helper that names a changed class stands for it, and one helper
         // can use another, so each round looks only for what the last one added.
         for ($round = array_keys($names); $round !== []; $round = array_keys($added)) {
             $added = [];
+            $distance++;
 
             foreach ($sources as $file => $code) {
                 if (isset($tests[$file]) || !$this->mentions($file, $code, $round)) {
                     continue;
                 }
 
-                $tests[$file] = true;
+                $tests[$file] = $this->rank($file, $code, $distance, $shortNames);
 
                 if (!str_ends_with($file, self::TEST_SUFFIX)) {
                     foreach ($this->declaredIn($code) as $name) {
@@ -73,11 +77,33 @@ class TestFinder
             }
         }
 
-        return $this->sorted(array_filter(
+        return $this->closestFirst(array_filter(
             $tests,
             fn(string $file) => str_ends_with($file, self::TEST_SUFFIX),
             ARRAY_FILTER_USE_KEY
         ));
+    }
+
+    /**
+     * Lower is closer. A test that mentions a changed class comes before one
+     * that only uses a helper that does. Then comes the test named after the
+     * class, and then the one that names changed classes most often.
+     *
+     * @param string[] $shortNames
+     * @return int[]
+     */
+    protected function rank(string $file, string $code, int $distance, array $shortNames): array
+    {
+        $test = basename($file, self::TEST_SUFFIX);
+        $namedAfter = array_filter($shortNames, fn(string $name) => str_starts_with($test, $name));
+        $mentions = array_sum(array_map(fn(string $name) => substr_count($code, $name), $shortNames));
+
+        return [$distance, $namedAfter === [] ? 1 : 0, -$mentions];
+    }
+
+    protected function shortName(string $name): string
+    {
+        return substr((string) strrchr('\\' . $name, '\\'), 1);
     }
 
     /**
@@ -121,7 +147,7 @@ class TestFinder
         $named = false;
 
         foreach ($names as $name) {
-            $short = substr((string) strrchr('\\' . $name, '\\'), 1);
+            $short = $this->shortName($name);
 
             if (!str_contains($code, $short)) {
                 continue;
@@ -188,14 +214,13 @@ class TestFinder
     }
 
     /**
-     * @param array<string, true> $tests
+     * @param array<string, int[]> $tests Ranks keyed by file
      * @return string[]
      */
-    protected function sorted(array $tests): array
+    protected function closestFirst(array $tests): array
     {
-        $files = array_keys($tests);
-        sort($files);
+        uksort($tests, fn(string $a, string $b) => [$tests[$a], $a] <=> [$tests[$b], $b]);
 
-        return $files;
+        return array_keys($tests);
     }
 }
