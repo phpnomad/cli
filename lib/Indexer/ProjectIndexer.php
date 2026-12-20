@@ -65,7 +65,8 @@ class ProjectIndexer
         $output->writeln('  Found ' . count($classes) . ' classes');
 
         $output->info('Walking boot sequences...');
-        $applications = $this->bootSequenceWalker->walk($path, $classes);
+        $source = new ClassSource($this->classIndex, $classes, $path);
+        $applications = $this->bootSequenceWalker->walk($path, $classes, $source);
         $output->writeln('  Found ' . count($applications) . ' application(s)');
 
         // Collect all Initializer FQCNs referenced in boot sequences
@@ -94,7 +95,7 @@ class ProjectIndexer
                 continue;
             }
 
-            $initializer = $this->initializerAnalyzer->analyze($class, $path);
+            $initializer = $this->initializerAnalyzer->analyze($class, $source);
             $initializers[$fqcn] = $initializer;
         }
 
@@ -123,7 +124,7 @@ class ProjectIndexer
                 continue;
             }
 
-            $resolvedControllers[$fqcn] = $this->controllerAnalyzer->analyze($class, $path);
+            $resolvedControllers[$fqcn] = $this->controllerAnalyzer->analyze($class, $source);
         }
 
         $output->writeln('  Resolved ' . count($resolvedControllers) . ' controllers');

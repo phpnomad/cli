@@ -5,13 +5,9 @@ namespace PHPNomad\Cli\Indexer;
 use PHPNomad\Cli\Indexer\Models\IndexedBinding;
 use PHPNomad\Cli\Indexer\Models\IndexedClass;
 use PHPNomad\Cli\Indexer\Models\IndexedInitializer;
+use PHPNomad\Cli\Indexer\Models\ListItem;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
-use PhpParser\Node\Stmt;
-use PhpParser\NodeFinder;
-use PhpParser\NodeTraverser;
-use PhpParser\NodeVisitor\NameResolver;
-use PhpParser\ParserFactory;
 
 class InitializerAnalyzer
 {
@@ -28,104 +24,71 @@ class InitializerAnalyzer
         'PHPNomad\\Facade\\Interfaces\\HasFacades' => 'getFacades',
     ];
 
+    public function __construct(
+        protected ListResolver $lists
+    ) {
+    }
+
     /**
-     * Analyze an Initializer class and extract everything it contributes.
+     * Analyze an Initializer class and extract everything it contributes,
+     * with what it takes from its parents.
      */
-    public function analyze(IndexedClass $class, string $basePath): IndexedInitializer
+    public function analyze(IndexedClass $class, ClassSource $source): IndexedInitializer
     {
-        $filePath = rtrim($basePath, '/') . '/' . $class->file;
-
-        if (!file_exists($filePath)) {
+        if ($source->node($class->fqcn) === null) {
             return $this->emptyInitializer($class);
         }
 
-        $parser = (new ParserFactory())->createForNewestSupportedVersion();
-
-        $code = file_get_contents($filePath);
-
-        if ($code === false) {
-            return $this->emptyInitializer($class);
-        }
-
-        try {
-            $ast = $parser->parse($code);
-        } catch (\Throwable $e) {
-            return $this->emptyInitializer($class);
-        }
-
-        if ($ast === null) {
-            return $this->emptyInitializer($class);
-        }
-
-        $traverser = new NodeTraverser();
-        $traverser->addVisitor(new NameResolver());
-        $ast = $traverser->traverse($ast);
-
-        $nodeFinder = new NodeFinder();
-        $classNodes = $nodeFinder->findInstanceOf($ast, Stmt\Class_::class);
-        $classNode = null;
-
-        foreach ($classNodes as $node) {
-            if ($node->namespacedName !== null && $node->namespacedName->toString() === $class->fqcn) {
-                $classNode = $node;
-                break;
-            }
-        }
-
-        if ($classNode === null) {
-            return $this->emptyInitializer($class);
-        }
-
-        $implements = $class->implements;
+        $implements = $source->interfaces($class->fqcn);
 
         $classDefinitions = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Loader\\Interfaces\\HasClassDefinitions')) {
-            $classDefinitions = $this->extractClassDefinitions($classNode, $class);
+            $classDefinitions = $this->extractClassDefinitions($class, $source);
         }
 
         $controllers = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Rest\\Interfaces\\HasControllers')) {
-            $controllers = $this->extractClassRefs($classNode, 'getControllers');
+            $controllers = $this->extractClassRefs($class, $source, 'getControllers');
         }
 
         $listeners = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Events\\Interfaces\\HasListeners')) {
-            $listeners = $this->extractMappedClassRefs($classNode, 'getListeners');
+            $listeners = $this->extractMappedClassRefs($class, $source, 'getListeners');
         }
 
         $eventBindings = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Events\\Interfaces\\HasEventBindings')) {
-            $eventBindings = $this->extractMappedClassRefs($classNode, 'getEventBindings');
+            $eventBindings = $this->extractMappedClassRefs($class, $source, 'getEventBindings');
         }
 
         $commands = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Console\\Interfaces\\HasCommands')) {
-            $commands = $this->extractClassRefs($classNode, 'getCommands');
+            $commands = $this->extractClassRefs($class, $source, 'getCommands');
         }
 
         $mutations = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Mutator\\Interfaces\\HasMutations')) {
-            $mutations = $this->extractMappedClassRefs($classNode, 'getMutations');
+            $mutations = $this->extractMappedClassRefs($class, $source, 'getMutations');
         }
 
         $taskHandlers = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Tasks\\Interfaces\\HasTaskHandlers')) {
-            $taskHandlers = $this->extractMappedClassRefs($classNode, 'getTaskHandlers');
+            $taskHandlers = $this->extractMappedClassRefs($class, $source, 'getTaskHandlers');
         }
 
         $typeDefinitions = [];
         if ($this->hasInterface($implements, 'PHPNomad\\GraphQL\\Interfaces\\HasTypeDefinitions')) {
-            $typeDefinitions = $this->extractClassRefs($classNode, 'getTypeDefinitions');
+            $typeDefinitions = $this->extractClassRefs($class, $source, 'getTypeDefinitions');
         }
 
         $updates = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Update\\Interfaces\\HasUpdates')) {
-            $updates = $this->extractClassRefs($classNode, 'getRoutines');
+            $updates = $this->extractClassRefs($class, $source, 'getRoutines');
         }
 
         $facades = [];
         if ($this->hasInterface($implements, 'PHPNomad\\Facade\\Interfaces\\HasFacades')) {
-            $facades = $this->extractClassRefs($classNode, 'getFacades');
+            $facades = $this->extractClassRefs($class, $source, 'getFacades');
         }
 
         $hasLoadCondition = $this->hasInterface($implements, 'PHPNomad\\Loader\\Interfaces\\HasLoadCondition');
@@ -157,56 +120,20 @@ class InitializerAnalyzer
      *
      * @return IndexedBinding[]
      */
-    protected function extractClassDefinitions(Stmt\Class_ $classNode, IndexedClass $class): array
+    protected function extractClassDefinitions(IndexedClass $class, ClassSource $source): array
     {
-        $method = $classNode->getMethod('getClassDefinitions');
-
-        if ($method === null) {
-            return [];
-        }
-
-        $returnArray = $this->findReturnArray($method);
-
-        if ($returnArray === null) {
-            return [];
-        }
-
         $bindings = [];
 
-        foreach ($returnArray->items as $item) {
-            if ($item === null || $item->key === null) {
-                continue;
-            }
-
-            $concrete = $this->resolveClassConstFetch($item->key);
+        foreach ($this->lists->returnsOf($class->fqcn, 'getClassDefinitions', $source) ?? [] as $item) {
+            $concrete = $item->key === null ? null : $this->resolveClassConstFetch($item->key);
 
             if ($concrete === null) {
                 continue;
             }
 
-            $abstracts = [];
+            $abstracts = $this->classNames($item, $source);
 
-            if ($item->value instanceof Expr\Array_) {
-                foreach ($item->value->items as $subItem) {
-                    if ($subItem === null) {
-                        continue;
-                    }
-
-                    $abstract = $this->resolveClassConstFetch($subItem->value);
-
-                    if ($abstract !== null) {
-                        $abstracts[] = $abstract;
-                    }
-                }
-            } else {
-                $abstract = $this->resolveClassConstFetch($item->value);
-
-                if ($abstract !== null) {
-                    $abstracts[] = $abstract;
-                }
-            }
-
-            if (!empty($abstracts)) {
+            if ($abstracts !== []) {
                 $bindings[] = new IndexedBinding(
                     $concrete,
                     $abstracts,
@@ -225,36 +152,22 @@ class InitializerAnalyzer
      *
      * @return string[]
      */
-    protected function extractClassRefs(Stmt\Class_ $classNode, string $methodName): array
+    protected function extractClassRefs(IndexedClass $class, ClassSource $source, string $methodName): array
     {
-        $method = $classNode->getMethod($methodName);
-
-        if ($method === null) {
-            return [];
-        }
-
-        $returnArray = $this->findReturnArray($method);
-
-        if ($returnArray === null) {
-            return [];
-        }
-
         $refs = [];
 
-        foreach ($returnArray->items as $item) {
-            if ($item === null) {
-                continue;
+        foreach ($this->lists->returnsOf($class->fqcn, $methodName, $source) ?? [] as $item) {
+            $names = $this->classNames($item, $source);
+
+            if ($names === []) {
+                $called = $this->resolveStaticCall($item->value);
+                $names = $called === null ? [] : [$called];
             }
 
-            $ref = $this->resolveClassConstFetch($item->value)
-                ?? $this->resolveStaticCall($item->value);
-
-            if ($ref !== null) {
-                $refs[] = $ref;
-            }
+            array_push($refs, ...$names);
         }
 
-        return $refs;
+        return array_values(array_unique($refs));
     }
 
     /**
@@ -262,61 +175,22 @@ class InitializerAnalyzer
      *
      * @return array<string, string[]>
      */
-    protected function extractMappedClassRefs(Stmt\Class_ $classNode, string $methodName): array
+    protected function extractMappedClassRefs(IndexedClass $class, ClassSource $source, string $methodName): array
     {
-        $method = $classNode->getMethod($methodName);
-
-        if ($method === null) {
-            return [];
-        }
-
-        $returnArray = $this->findReturnArray($method);
-
-        if ($returnArray === null) {
-            return [];
-        }
-
         $map = [];
 
-        foreach ($returnArray->items as $item) {
-            if ($item === null || $item->key === null) {
-                continue;
-            }
+        foreach ($this->lists->returnsOf($class->fqcn, $methodName, $source) ?? [] as $item) {
+            $key = match (true) {
+                $item->key === null => null,
+                $item->key instanceof Node\Scalar\String_ => $item->key->value,
+                default => $this->resolveClassConstFetch($item->key),
+            };
 
-            $key = $this->resolveClassConstFetch($item->key);
+            $values = $key === null ? [] : $this->classNames($item, $source);
 
-            if ($key === null) {
-                if ($item->key instanceof Node\Scalar\String_) {
-                    $key = $item->key->value;
-                } else {
-                    continue;
-                }
-            }
-
-            $values = [];
-
-            if ($item->value instanceof Expr\Array_) {
-                foreach ($item->value->items as $subItem) {
-                    if ($subItem === null) {
-                        continue;
-                    }
-
-                    $val = $this->resolveClassConstFetch($subItem->value);
-
-                    if ($val !== null) {
-                        $values[] = $val;
-                    }
-                }
-            } else {
-                $val = $this->resolveClassConstFetch($item->value);
-
-                if ($val !== null) {
-                    $values[] = $val;
-                }
-            }
-
-            if (!empty($values)) {
-                $map[$key] = $values;
+            if ($values !== []) {
+                // Two parts of the list can name the same event.
+                $map[$key] = array_values(array_unique(array_merge($map[$key] ?? [], $values)));
             }
         }
 
@@ -324,21 +198,29 @@ class InitializerAnalyzer
     }
 
     /**
-     * Find the Array_ node in a method's return statement.
+     * The classes an entry names: one `Foo::class`, or a list of them.
+     *
+     * @return string[]
      */
-    protected function findReturnArray(Stmt\ClassMethod $method): ?Expr\Array_
+    protected function classNames(ListItem $item, ClassSource $source): array
     {
-        if ($method->stmts === null) {
-            return null;
+        $name = $this->resolveClassConstFetch($item->value);
+
+        if ($name !== null) {
+            return [$name];
         }
 
-        foreach ($method->stmts as $stmt) {
-            if ($stmt instanceof Stmt\Return_ && $stmt->expr instanceof Expr\Array_) {
-                return $stmt->expr;
+        $names = [];
+
+        foreach ($this->lists->resolve($item->value, $item->class, $item->scope, $source) as $part) {
+            $name = $this->resolveClassConstFetch($part->value);
+
+            if ($name !== null) {
+                $names[] = $name;
             }
         }
 
-        return null;
+        return $names;
     }
 
     /**
