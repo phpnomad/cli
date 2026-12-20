@@ -47,6 +47,19 @@ class InspectTestsCommandTest extends TestCase
         ], $this->named(['files' => 'lib/Orders/Ledger.php']));
     }
 
+    public function testTheClosestTestsComeFirst(): void
+    {
+        $this->project->write(
+            'tests/Orders/ABusyTest.php',
+            '<?php namespace Shop\Tests; use Shop\Orders\Ledger; class ABusyTest { function test() { new Ledger(); new Ledger(); Ledger::class; } }'
+        );
+        $named = $this->runInOrder(['files' => 'lib/Orders/Ledger.php']);
+
+        // Named after the class, then the most mentions, and through a helper last.
+        $this->assertSame(['tests/Orders/LedgerTest.php', 'tests/Orders/ABusyTest.php'], array_slice($named, 0, 2));
+        $this->assertSame('tests/FlowTest.php', end($named));
+    }
+
     public function testAnInterfaceCountsAndAChangedTestNamesItself(): void
     {
         $this->assertSame(
@@ -94,6 +107,18 @@ class InspectTestsCommandTest extends TestCase
      * @return string[]
      */
     private function named(array $params): array
+    {
+        $tests = $this->runInOrder($params);
+        sort($tests);
+
+        return $tests;
+    }
+
+    /**
+     * @param array<string, string> $params
+     * @return string[]
+     */
+    private function runInOrder(array $params): array
     {
         [$code, $output] = $this->runWith($params + ['format' => 'json']);
         $this->assertSame(0, $code, $output);

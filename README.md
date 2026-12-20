@@ -161,7 +161,7 @@ phpnomad inspect:tests --files=lib/Orders/Ledger.php  # Files you name, separate
 phpnomad inspect:tests --since=origin/main --format=json
 ```
 
-`--since` covers committed, uncommitted, new and deleted files. The list format prints one path on each line, so it can feed the test runner:
+`--since` covers committed, uncommitted, new and deleted files. The closest tests come first, so you can take the top of a long list. The list format prints one path on each line, so it can feed the test runner:
 
 ```bash
 phpnomad inspect:tests --since=origin/main | xargs -r -n1 vendor/bin/phpunit
