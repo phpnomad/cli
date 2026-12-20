@@ -62,6 +62,7 @@ class ProjectIndexer
 
         $output->info('Scanning project files...');
         $classes = $this->classIndex->build($path);
+        $looseReferences = $this->classIndex->looseReferences();
         $output->writeln('  Found ' . count($classes) . ' classes');
 
         $output->info('Walking boot sequences...');
@@ -329,7 +330,7 @@ class ProjectIndexer
 
         // Build dependency graph
         $output->info('Building dependency graph...');
-        $graph = $this->graphBuilder->build($indexWithDeps);
+        $graph = $this->graphBuilder->build($indexWithDeps, $looseReferences);
         $output->writeln('  Dependency map:  ' . count($graph['dependencyMap']) . ' nodes');
         $output->writeln('  Dependents map:  ' . count($graph['dependentsMap']) . ' nodes');
         $output->writeln('  Orphans:         ' . count($graph['orphans']));

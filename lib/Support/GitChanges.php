@@ -41,6 +41,24 @@ class GitChanges
         return $lines === null ? null : implode("\n", $lines);
     }
 
+    /**
+     * Write the whole project as it was where HEAD left $ref into an empty directory.
+     */
+    public function checkoutBefore(string $path, string $ref, string $directory): bool
+    {
+        $base = $this->base($path, $ref);
+
+        if ($base === null) {
+            return false;
+        }
+
+        $command = 'set -o pipefail; git -C ' . escapeshellarg($path) . ' archive ' . escapeshellarg($base)
+            . ' | tar -x -C ' . escapeshellarg($directory);
+        exec('bash -c ' . escapeshellarg($command) . ' 2>/dev/null', $output, $code);
+
+        return $code === 0;
+    }
+
     protected function base(string $path, string $ref): ?string
     {
         // A value that starts with a dash would reach git as an option.

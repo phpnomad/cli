@@ -53,6 +53,22 @@ class ClassReferencesTest extends TestCase
         );
     }
 
+    public function testCodeOutsideAnyClassGoesByItsFile(): void
+    {
+        $this->project
+            ->write('public/index.php', '<?php use App\Shop; use App\Forgotten; (new Shop())->open();')
+            ->write('bin/stock', "#!/usr/bin/env php\n<?php \\App\\Prices::load();")
+            ->write('Makefile', 'stock: ; php bin/stock')
+            ->write('lib/Size.php', '<?php namespace App; enum Size { case Small; function till(): Till { return new Till(); } }');
+        $index = $this->project->index();
+
+        $this->assertSame(['public/index.php'], $this->targets($index->dependentsMap, 'App\Shop', 'referenced-by'));
+        $this->assertContains('bin/stock', $this->targets($index->dependentsMap, 'App\Prices', 'referenced-by'));
+        $this->assertContains('lib/Size.php', $this->targets($index->dependentsMap, 'App\Till', 'referenced-by'));
+        // An import with no use leaves the class unused.
+        $this->assertSame(['App\Forgotten'], $this->orphans($index));
+    }
+
     public function testOnlyAClassThatNothingUsesIsAnOrphan(): void
     {
         $this->assertSame(['App\Forgotten', 'App\Shop'], $this->orphans($this->project->index()));

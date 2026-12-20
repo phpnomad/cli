@@ -20,7 +20,7 @@ PHPNomad CLI scans a target project directory, walks the `Application -> Bootstr
 10. **FacadeAnalyzer** resolves facade classes to extract which interface each proxies via `abstractInstance()`.
 11. **TaskHandlerAnalyzer** links task handler classes to their task classes and extracts the task's runtime ID.
 12. **MutationAnalyzer** resolves mutation handlers, detecting adapter trait usage and action mappings.
-13. **DependencyGraphBuilder** builds a unified relationship graph from all indexed data and inverts it for reverse lookups. Identifies orphan classes with no relationships.
+13. **DependencyGraphBuilder** builds a unified relationship graph from all indexed data and inverts it for reverse lookups. Lists as orphans the classes that nothing in the project uses.
 
 ### Output format
 
@@ -43,12 +43,12 @@ The index is written as JSONL files in `.phpnomad/` for token-efficient consumpt
   mutations.jsonl        # One mutation handler per line (actions, adapter info)
   dependency-map.jsonl   # What each class depends on (all relationship types)
   dependents-map.jsonl   # What depends on each class (reverse lookup)
-  orphans.jsonl          # Classes with no relationships in either direction
+  orphans.jsonl          # Classes that nothing in the project uses
 ```
 
 Each line is a self-contained JSON object. An AI agent can `grep "PayoutDatastore" .phpnomad/dependents-map.jsonl` to find everything that depends on an interface without reading a single source file.
 
-The **dependency-map** and **dependents-map** are a unified relationship graph covering all edge types: constructor injection, interface implementation, inheritance, trait usage, event listeners, task handlers, facade proxies, DI bindings, and mutation adapters. The dependency-map shows outbound edges (what does X depend on?), the dependents-map shows inbound edges (what depends on X?). The **orphans** file lists classes with no relationships in either direction, flagging candidates for removal.
+The **dependency-map** and **dependents-map** are a unified relationship graph covering all edge types: constructor injection, interface implementation, inheritance, trait usage, event listeners, task handlers, facade proxies, DI bindings, mutation adapters, and `references` for any other use in code, such as `new Order()` or `Order::find()`. The dependency-map shows outbound edges (what does X depend on?), the dependents-map shows inbound edges (what depends on X?). Code outside any class, such as a script or an enum, goes by its file name. The **orphans** file lists classes that nothing in the project uses, as candidates for removal. Tests are not read, so a class that only tests use is listed.
 
 ## Commands
 
@@ -168,6 +168,23 @@ phpnomad inspect:tests --since=origin/main | xargs -r -n1 vendor/bin/phpunit
 ```
 
 A test is named when it mentions a changed class, interface, trait or enum, or when it uses a test helper that does. A test that reaches the class only through other code is not named, so run the whole suite once before you merge.
+
+### `phpnomad inspect:changes`
+
+Say what a change did to the project's structure. It indexes the project as it was where you left the ref, indexes it as it is now, and compares the two.
+
+```bash
+phpnomad inspect:changes --since=origin/main
+phpnomad inspect:changes --since=origin/main --format=json
+```
+
+```
+route changed: Shop\Orders\ListOrders, GET /list is now POST /orders (lib/Orders/ListOrders.php)
+binding changed: Shop\Orders\Ledger, Shop\Orders\FileLedger is now Shop\Orders\QuickLedger
+new class nothing uses: Shop\Orders\Cancel (lib/Orders/Cancel.php)
+```
+
+It reports routes added, removed, changed, or left without middleware or validations. It also reports tables and columns, events and their payloads, bindings, and constructors. A new class that nothing uses is often a controller that no initializer names. Both sides are read against the dependencies installed now.
 
 ### `phpnomad make`
 
